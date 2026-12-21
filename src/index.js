@@ -38,7 +38,7 @@ button:disabled { opacity: .5; cursor: default; }
 <button id="send">Отправить сообщение</button>
 <p id="status">Введите пароль для подключения</p>
 <div class="toolbar">
-  <button id="refresh" class="secondary">Обновить историю</button>
+  <button id="copyLatest" class="secondary">Копировать последнее сообщение</button>
   <button id="clear" class="danger">Очистить историю</button>
 </div>
 <h3>История сообщений</h3>
@@ -157,7 +157,17 @@ document.getElementById("send").onclick = async () => {
   finally { button.disabled = false; }
 };
 
-document.getElementById("refresh").onclick = loadHistory;
+document.getElementById("copyLatest").onclick = async () => {
+  if (!password.value) { setStatus("Сначала введите пароль"); return; }
+  if (!messages.length) await loadHistory();
+  if (!messages.length) { setStatus("Нет сообщений для копирования"); return; }
+  try {
+    await navigator.clipboard.writeText(messages[0].message);
+    setStatus("Последнее сообщение скопировано");
+  } catch {
+    setStatus("Не удалось скопировать: разреши доступ к буферу обмена");
+  }
+};
 document.getElementById("clear").onclick = async () => {
   if (!password.value) { setStatus("Сначала введите пароль"); return; }
   if (!confirm("Удалить всю историю сообщений?")) return;
