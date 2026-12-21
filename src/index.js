@@ -109,10 +109,11 @@ function upsertMessage(item) {
 async function loadHistory() {
   if (!password.value) return;
   const requestId = ++historyRequestId;
+  const mutationVersion = localMutationVersion;
   try {
     const response = await fetch("/api/history", { headers: authHeaders() });
     if (response.status === 401) {
-      if (requestId === historyRequestId) {
+      if (requestId === historyRequestId && mutationVersion === localMutationVersion) {
         messages = [];
         renderHistory();
       }
@@ -121,7 +122,7 @@ async function loadHistory() {
     }
     if (!response.ok) throw new Error("HTTP " + response.status);
     const data = await response.json();
-    if (requestId !== historyRequestId) return;
+    if (requestId !== historyRequestId || mutationVersion !== localMutationVersion) return;
     messages = Array.isArray(data.messages) ? data.messages : [];
     renderHistory();
   } catch (error) {
@@ -147,7 +148,7 @@ function connect(isRetry = false) {
         setStatus("Подключено");
         await loadHistory();
       } else if (data.type === "message" && data.item) {
-        await loadHistory();
+        upsertMessage(data.item);
       } else if (data.type === "refresh") {
         await loadHistory();
       } else if (data.type === "cleared") {
@@ -208,9 +209,9 @@ document.getElementById("send").onclick = async () => {
       const detail = (await response.text()).slice(0, 180);
       throw new Error("HTTP " + response.status + (detail ? " — " + detail : ""));
     }
-    await response.json();
+    const result = await response.json();
     input.value = "";
-    await loadHistory();
+    upsertMessage(result.item);
     setStatus("Сообщение отправлено");
   } catch (error) { setStatus("Ошибка отправки: " + error.message); }
   finally { button.disabled = false; }
@@ -392,8 +393,7 @@ export default {
           return new Response("Invalid message", { status: 400 });
         }
         const item = await room.publish(data.message);
-        const messages = await room.getHistory();
-        return Response.json({ ok: true, item, messages });
+        return Response.json({ ok: true, item });
       }
       if (url.pathname === "/api/history" && request.method === "GET") {
         return Response.json({ messages: await room.getHistory() });
