@@ -52,8 +52,6 @@ let socket = null;
 let reconnectTimer = null;
 let messages = [];
 let reconnectEnabled = true;
-let localChangesSinceConnect = false;
-const deletedIds = new Set();
 
 function authHeaders() {
   return { "Authorization": "Bearer " + password.value, "Content-Type": "application/json" };
@@ -128,25 +126,12 @@ function connect(isRetry = false) {
   currentSocket.onmessage = event => {
     try {
       const data = JSON.parse(event.data);
-      if (data.type === "auth") { setStatus("Подключено"); }
-      else if (data.type === "history") {
-        const incoming = data.messages || [];
-        if (!localChangesSinceConnect) {
-          messages = incoming;
-        } else {
-          const merged = new Map();
-          for (const item of incoming) if (!deletedIds.has(String(item.id))) merged.set(String(item.id), item);
-          for (const item of messages) if (!deletedIds.has(String(item.id))) merged.set(String(item.id), item);
-          messages = Array.from(merged.values()).sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 50);
-        }
-        renderHistory();
+      if (data.type === "auth") {
+        setStatus("Подключено");
+        await loadHistory();
+      } else if (data.type === "message" || data.type === "refresh") {
+        await loadHistory();
       }
-      else if (data.type === "new") {
-        localChangesSinceConnect = true;
-        messages = [data.item, ...messages.filter(item => Number(item.id) !== Number(data.item.id))].slice(0, 50);
-        renderHistory();
-      } else if (data.type === "cleared") { localChangesSinceConnect = true; messages = []; deletedIds.clear(); renderHistory(); }
-      else if (data.type === "deleted") { localChangesSinceConnect = true; deletedIds.add(String(data.id)); messages = messages.filter(item => Number(item.id) !== Number(data.id)); renderHistory(); }
       else if (data.type === "error") {
         reconnectEnabled = false;
         clearTimeout(reconnectTimer);
@@ -172,17 +157,14 @@ async function deleteMessage(id, button) {
     const response = await fetch("/api/delete", {
       method: "POST",
       headers: authHeaders(),
-      body: JSON.stringify({ id: Number(id) })
+      body: JSON.stringify({ id: String(id) })
     });
     if (!response.ok) {
       const detail = (await response.text()).slice(0, 180);
       setStatus("Удаление не выполнено: HTTP " + response.status + (detail ? " — " + detail : ""));
       return;
     }
-    localChangesSinceConnect = true;
-    deletedIds.add(String(id));
-    messages = messages.filter(item => Number(item.id) !== Number(id));
-    renderHistory();
+    await loadHistory();
     setStatus("Сообщение удалено");
   } catch (error) {
     setStatus("Ошибка удаления: " + error.message);
@@ -203,13 +185,8 @@ document.getElementById("send").onclick = async () => {
       const detail = (await response.text()).slice(0, 180);
       throw new Error("HTTP " + response.status + (detail ? " — " + detail : ""));
     }
-    const result = await response.json();
-    if (result.item) {
-      localChangesSinceConnect = true;
-      messages = [result.item, ...messages.filter(item => Number(item.id) !== Number(result.item.id))].slice(0, 50);
-      renderHistory();
-    }
     input.value = "";
+    await loadHistory();
     setStatus("Сообщение отправлено");
   } catch (error) { setStatus("Ошибка отправки: " + error.message); }
   finally { button.disabled = false; }
@@ -299,7 +276,6 @@ export class ChatRoom extends DurableObject {
         authenticated = true;
         this.sessions.add(server);
         server.send(JSON.stringify({ type: "auth" }));
-        server.send(JSON.stringify({ type: "history", messages: await this.getHistory() }));
       } else {
         server.send(JSON.stringify({ type: "error", message: "Неверный пароль" }));
         server.close();
@@ -334,7 +310,7 @@ export class ChatRoom extends DurableObject {
     ).toArray();
     const row = rows[0];
     const item = { id: row.id, message: row.message, createdAt: row.created_at };
-    this.broadcast({ type: "new", item });
+    this.broadcast({ type: "message", message });
     return item;
   }
 
@@ -347,8 +323,10 @@ export class ChatRoom extends DurableObject {
 
   async deleteMessage(id) {
     await this.ensureSchema();
-    this.ctx.storage.sql.exec("DELETE FROM messages WHERE id = ?", id);
-    this.broadcast({ type: "deleted", id });
+    const normalizedId = String(id ?? "").trim();
+    if (!normalizedId) throw new Error("Invalid message ID");
+    this.ctx.storage.sql.exec("DELETE FROM messages WHERE CAST(id AS TEXT) = ?", normalizedId);
+    this.broadcast({ type: "refresh" });
     return true;
   }
 
@@ -400,12 +378,11 @@ export default {
         let data;
         try { data = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
         const rawId = data?.id ?? data?.messageId ?? data?.message_id;
-        const messageId = typeof rawId === "string" ? Number(rawId.trim()) : Number(rawId);
-        if (!Number.isSafeInteger(messageId) || messageId < 1) {
-          return new Response("Invalid id (received: " + JSON.stringify(rawId) + ")", { status: 400 });
+        if ((typeof rawId !== "string" && typeof rawId !== "number") || !String(rawId).trim()) {
+          return new Response("Invalid message ID", { status: 400 });
         }
-        await room.deleteMessage(messageId);
-        return Response.json({ ok: true, id: messageId });
+        await room.deleteMessage(String(rawId));
+        return Response.json({ ok: true, id: String(rawId) });
       }
     }
     return new Response("Not found", { status: 404 });
