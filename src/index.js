@@ -156,6 +156,7 @@ async function loadHistory() {
 function connect(isRetry = false) {
   if (!password.value) { setStatus("Введите пароль"); return; }
   if (!isRetry) reconnectEnabled = true;
+  clearInterval(heartbeatTimer);
   if (socket) {
     try { socket.onclose = null; socket.close(); } catch {}
   }
@@ -283,6 +284,7 @@ export class ChatRoom extends DurableObject {
     this.env = env;
     this.sessions = new Set();
     this.schemaReady = false;
+    this.schemaPromise = null;
   }
 
   async ensureSchema() {
@@ -332,7 +334,7 @@ export class ChatRoom extends DurableObject {
     server.accept();
     let authenticated = false;
 
-    server.addEventListener("message", async event => {
+    server.addEventListener("message", event => {
       if (authenticated) {
         try {
           const data = JSON.parse(event.data);
