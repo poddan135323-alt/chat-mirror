@@ -108,12 +108,15 @@ async function loadHistory() {
 
 function connect() {
   if (!password.value) { setStatus("Введите пароль"); return; }
-  if (socket) { try { socket.close(); } catch {} }
+  if (socket) {
+    try { socket.onclose = null; socket.close(); } catch {}
+  }
   clearTimeout(reconnectTimer);
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  socket = new WebSocket(protocol + "//" + location.host + "/ws");
-  socket.onopen = () => socket.send(password.value);
-  socket.onmessage = event => {
+  const currentSocket = new WebSocket(protocol + "//" + location.host + "/ws");
+  socket = currentSocket;
+  currentSocket.onopen = () => currentSocket.send(password.value);
+  currentSocket.onmessage = event => {
     try {
       const data = JSON.parse(event.data);
       if (data.type === "auth") { setStatus("Подключено"); loadHistory(); }
@@ -126,18 +129,24 @@ function connect() {
       else if (data.type === "error") setStatus(data.message);
     } catch {}
   };
-  socket.onclose = () => {
+  currentSocket.onclose = () => {
+    if (socket !== currentSocket) return;
     setStatus("Соединение закрыто");
     if (password.value) reconnectTimer = setTimeout(connect, 5000);
   };
-  socket.onerror = () => setStatus("Ошибка соединения");
+  currentSocket.onerror = () => setStatus("Ошибка соединения");
 }
 
 async function deleteMessage(id) {
   if (!password.value) return;
   try {
     const response = await fetch("/api/delete", { method: "POST", headers: authHeaders(), body: JSON.stringify({ id }) });
-    if (!response.ok) setStatus("Не удалось удалить сообщение");
+    if (!response.ok) {
+      setStatus("Не удалось удалить сообщение");
+      return;
+    }
+    await loadHistory();
+    setStatus("Сообщение удалено");
   } catch { setStatus("Ошибка удаления сообщения"); }
 }
 
