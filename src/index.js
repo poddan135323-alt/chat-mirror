@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
-const PAGE = \`<!DOCTYPE html>
+const PAGE = `<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="UTF-8">
@@ -175,7 +175,7 @@ password.addEventListener("change", () => { connect(); loadHistory(); });
 password.addEventListener("keydown", event => { if (event.key === "Enter") { connect(); loadHistory(); } });
 </script>
 </body>
-</html>\`;
+</html>`;
 
 export class ChatRoom extends DurableObject {
   constructor(ctx, env) {
@@ -188,13 +188,13 @@ export class ChatRoom extends DurableObject {
 
   async ensureSchema() {
     if (this.schemaReady) return;
-    this.ctx.storage.sql.exec(\`
+    this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         message TEXT NOT NULL,
         created_at TEXT NOT NULL
       )
-    \`);
+    `);
     const migrated = await this.ctx.storage.get("history_migrated");
     if (!migrated) {
       const latest = await this.ctx.storage.get("latest");
