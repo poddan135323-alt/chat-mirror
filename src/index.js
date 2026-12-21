@@ -211,7 +211,19 @@ document.getElementById("send").onclick = async () => {
     }
     const result = await response.json();
     input.value = "";
-    upsertMessage(result.item);
+    if (Array.isArray(result.messages)) {
+      const byId = new Map(messages.map(item => [String(item.id), item]));
+      for (const item of result.messages) byId.set(String(item.id), item);
+      if (result.item) byId.set(String(result.item.id), result.item);
+      messages = Array.from(byId.values())
+        .sort((a, b) => Number(b.id) - Number(a.id))
+        .slice(0, 50);
+      localMutationVersion++;
+      renderHistory();
+    } else {
+      upsertMessage(result.item);
+      await loadHistory();
+    }
     setStatus("Сообщение отправлено");
   } catch (error) { setStatus("Ошибка отправки: " + error.message); }
   finally { button.disabled = false; }
@@ -393,7 +405,8 @@ export default {
           return new Response("Invalid message", { status: 400 });
         }
         const item = await room.publish(data.message);
-        return Response.json({ ok: true, item });
+        const messages = await room.getHistory();
+        return Response.json({ ok: true, item, messages });
       }
       if (url.pathname === "/api/history" && request.method === "GET") {
         return Response.json({ messages: await room.getHistory() });
