@@ -1,257 +1,341 @@
 import { DurableObject } from "cloudflare:workers";
 
-const PAGE = `<!DOCTYPE html>
+const PAGE = \`<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f5f5f5">
 <title>Chat Mirror</title>
 <style>
-body {
-  font-family: Arial, sans-serif;
-  max-width: 700px;
-  margin: 40px auto;
-  padding: 20px;
-  background: #f4f4f4;
-}
-h1 { color: #222; }
-input, textarea, button {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 12px;
-  margin: 8px 0;
-  font-size: 16px;
-}
-textarea { min-height: 130px; }
-button {
-  background: #222;
-  color: white;
-  border: 0;
-  cursor: pointer;
-}
-#message {
-  background: white;
-  padding: 18px;
-  min-height: 100px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  border-radius: 6px;
-}
-#status { color: #666; }
+* { box-sizing: border-box; }
+body { font-family: Arial, sans-serif; max-width: 760px; margin: 24px auto; padding: 16px; background: #f5f5f5; color: #222; }
+h1 { margin: 0 0 18px; }
+input, textarea, button { width: 100%; padding: 12px; margin: 7px 0; font-size: 16px; border-radius: 7px; }
+input, textarea { border: 1px solid #ccc; background: white; }
+textarea { min-height: 125px; resize: vertical; }
+button { border: 0; background: #222; color: white; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+.secondary { background: #666; }
+.danger { background: #a83232; }
+#status { min-height: 20px; color: #666; font-size: 14px; }
+.toolbar { display: flex; gap: 8px; align-items: center; }
+.toolbar button { width: auto; flex: 1; }
+#history { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.entry { background: white; border: 1px solid #e2e2e2; border-radius: 8px; padding: 13px; }
+.entry time { display: block; color: #777; font-size: 12px; margin-bottom: 8px; }
+.entry .body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.4; }
+.entry-actions { display: flex; gap: 8px; margin-top: 10px; }
+.entry-actions button { width: auto; margin: 0; padding: 8px 12px; font-size: 13px; }
+.empty { color: #777; background: white; padding: 18px; border-radius: 8px; text-align: center; }
+@media (max-width: 520px) { body { margin: 8px auto; padding: 12px; } .toolbar { flex-direction: column; gap: 0; } .toolbar button { width: 100%; } }
 </style>
 </head>
 <body>
 <h1>Chat Mirror</h1>
-<input id="password" type="password" placeholder="Пароль">
+<input id="password" type="password" placeholder="Пароль" autocomplete="current-password">
 <textarea id="input" placeholder="Вставь сюда сообщение из ChatGPT"></textarea>
 <button id="send">Отправить сообщение</button>
-<p id="status">Не подключено</p>
-<h3>Последнее сообщение</h3>
-<div id="message">Ожидание сообщения...</div>
-
+<p id="status">Введите пароль для подключения</p>
+<div class="toolbar">
+  <button id="refresh" class="secondary">Обновить историю</button>
+  <button id="clear" class="danger">Очистить историю</button>
+</div>
+<h3>История сообщений</h3>
+<div id="history"><div class="empty">Ожидание сообщений...</div></div>
 <script>
 const password = document.getElementById("password");
 const input = document.getElementById("input");
-const status = document.getElementById("status");
-const output = document.getElementById("message");
-let socket;
+const statusEl = document.getElementById("status");
+const historyEl = document.getElementById("history");
+let socket = null;
+let reconnectTimer = null;
+let messages = [];
 
-function connect() {
-  if (!password.value) {
-    status.textContent = "Введи пароль";
+function authHeaders() {
+  return { "Authorization": "Bearer " + password.value, "Content-Type": "application/json" };
+}
+function setStatus(text) { statusEl.textContent = text; }
+
+function renderHistory() {
+  historyEl.replaceChildren();
+  if (!messages.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "Сообщений пока нет";
+    historyEl.appendChild(empty);
     return;
   }
-
-  if (socket) socket.close();
-
-  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  socket = new WebSocket(protocol + "//" + location.host + "/ws");
-
-  socket.onopen = () => {
-    socket.send(password.value);
-  };
-
-  socket.onmessage = (event) => {
-    try {
-      const data = JSON.parse(event.data);
-      if (data.type === "auth") {
-        status.textContent = "Подключено";
-      } else if (data.type === "message") {
-        output.textContent = data.message;
-      } else if (data.type === "error") {
-        status.textContent = data.message;
-      }
-    } catch (e) {}
-  };
-
-  socket.onclose = () => {
-    status.textContent = "Соединение закрыто";
-  };
-
-  socket.onerror = () => {
-    status.textContent = "Ошибка соединения";
-  };
+  for (const item of messages) {
+    const card = document.createElement("article");
+    card.className = "entry";
+    const time = document.createElement("time");
+    const date = new Date(item.createdAt);
+    time.textContent = Number.isNaN(date.getTime()) ? "" : date.toLocaleString("ru-RU");
+    const body = document.createElement("div");
+    body.className = "body";
+    body.textContent = item.message;
+    const actions = document.createElement("div");
+    actions.className = "entry-actions";
+    const copy = document.createElement("button");
+    copy.className = "secondary";
+    copy.textContent = "Копировать";
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(item.message); setStatus("Сообщение скопировано"); }
+      catch { setStatus("Не удалось скопировать: разреши доступ к буферу обмена"); }
+    };
+    const remove = document.createElement("button");
+    remove.className = "danger";
+    remove.textContent = "Удалить";
+    remove.onclick = () => deleteMessage(item.id);
+    actions.append(copy, remove);
+    card.append(time, body, actions);
+    historyEl.appendChild(card);
+  }
 }
 
-password.addEventListener("change", connect);
+async function loadHistory() {
+  if (!password.value) return;
+  try {
+    const response = await fetch("/api/history", { headers: authHeaders() });
+    if (response.status === 401) { setStatus("Неверный пароль"); return; }
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const data = await response.json();
+    messages = data.messages || [];
+    renderHistory();
+  } catch (error) { setStatus("Не удалось загрузить историю: " + error.message); }
+}
+
+function connect() {
+  if (!password.value) { setStatus("Введите пароль"); return; }
+  if (socket) { try { socket.close(); } catch {} }
+  clearTimeout(reconnectTimer);
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  socket = new WebSocket(protocol + "//" + location.host + "/ws");
+  socket.onopen = () => socket.send(password.value);
+  socket.onmessage = event => {
+    try {
+      const data = JSON.parse(event.data);
+      if (data.type === "auth") { setStatus("Подключено"); loadHistory(); }
+      else if (data.type === "history") { messages = data.messages || []; renderHistory(); }
+      else if (data.type === "new") {
+        messages = [data.item, ...messages.filter(item => item.id !== data.item.id)].slice(0, 50);
+        renderHistory();
+      } else if (data.type === "cleared") { messages = []; renderHistory(); }
+      else if (data.type === "deleted") { messages = messages.filter(item => item.id !== data.id); renderHistory(); }
+      else if (data.type === "error") setStatus(data.message);
+    } catch {}
+  };
+  socket.onclose = () => {
+    setStatus("Соединение закрыто");
+    if (password.value) reconnectTimer = setTimeout(connect, 5000);
+  };
+  socket.onerror = () => setStatus("Ошибка соединения");
+}
+
+async function deleteMessage(id) {
+  if (!password.value) return;
+  try {
+    const response = await fetch("/api/delete", { method: "POST", headers: authHeaders(), body: JSON.stringify({ id }) });
+    if (!response.ok) setStatus("Не удалось удалить сообщение");
+  } catch { setStatus("Ошибка удаления сообщения"); }
+}
 
 document.getElementById("send").onclick = async () => {
-  if (!password.value) {
-    status.textContent = "Сначала введи пароль";
-    return;
-  }
-
-  const response = await fetch("/api/send", {
-    method: "POST",
-    headers: {
-      "Authorization": "Bearer " + password.value,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({ message: input.value })
-  });
-
-  if (response.ok) {
+  if (!password.value) { setStatus("Сначала введите пароль"); return; }
+  if (!input.value.trim()) { setStatus("Сообщение пустое"); return; }
+  const button = document.getElementById("send");
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/send", { method: "POST", headers: authHeaders(), body: JSON.stringify({ message: input.value }) });
+    if (response.status === 401) { setStatus("Неверный пароль"); return; }
+    if (!response.ok) throw new Error("HTTP " + response.status);
     input.value = "";
-    status.textContent = "Сообщение отправлено";
-  } else {
-    status.textContent = "Ошибка отправки: " + response.status;
-  }
+    setStatus("Сообщение отправлено");
+    await loadHistory();
+  } catch (error) { setStatus("Ошибка отправки: " + error.message); }
+  finally { button.disabled = false; }
 };
 
-if (password.value) connect();
+document.getElementById("refresh").onclick = loadHistory;
+document.getElementById("clear").onclick = async () => {
+  if (!password.value) { setStatus("Сначала введите пароль"); return; }
+  if (!confirm("Удалить всю историю сообщений?")) return;
+  try {
+    const response = await fetch("/api/clear", { method: "POST", headers: authHeaders() });
+    if (response.status === 401) { setStatus("Неверный пароль"); return; }
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    messages = [];
+    renderHistory();
+    setStatus("История очищена");
+  } catch (error) { setStatus("Ошибка очистки: " + error.message); }
+};
+
+password.addEventListener("change", () => { connect(); loadHistory(); });
+password.addEventListener("keydown", event => { if (event.key === "Enter") { connect(); loadHistory(); } });
 </script>
 </body>
-</html>`;
+</html>\`;
 
 export class ChatRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.sessions = new Set();
+    this.ctx = ctx;
     this.env = env;
+    this.sessions = new Set();
+    this.schemaReady = false;
+  }
+
+  async ensureSchema() {
+    if (this.schemaReady) return;
+    this.ctx.storage.sql.exec(\`
+      CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    \`);
+    const migrated = await this.ctx.storage.get("history_migrated");
+    if (!migrated) {
+      const latest = await this.ctx.storage.get("latest");
+      if (typeof latest === "string" && latest.length) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO messages (message, created_at) VALUES (?, ?)",
+          latest,
+          new Date().toISOString()
+        );
+      }
+      await this.ctx.storage.delete("latest");
+      await this.ctx.storage.put("history_migrated", true);
+    }
+    this.schemaReady = true;
+  }
+
+  async getHistory() {
+    await this.ensureSchema();
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT id, message, created_at FROM messages ORDER BY id DESC LIMIT 50"
+    ).toArray();
+    return rows.map(row => ({ id: row.id, message: row.message, createdAt: row.created_at }));
   }
 
   async fetch(request) {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-
     server.accept();
-
     let authenticated = false;
 
-    server.addEventListener("message", async (event) => {
-      if (!authenticated) {
-        if (event.data === this.env.MIRROR_PASSWORD) {
-          authenticated = true;
-          this.sessions.add(server);
-
-          server.send(JSON.stringify({ type: "auth" }));
-
-          const latest = await this.ctx.storage.get("latest");
-          if (latest) {
-            server.send(JSON.stringify({
-              type: "message",
-              message: latest
-            }));
-          }
-        } else {
-          server.send(JSON.stringify({
-            type: "error",
-            message: "Неверный пароль"
-          }));
-          server.close();
-        }
+    server.addEventListener("message", async event => {
+      if (authenticated) return;
+      if (event.data === this.env.MIRROR_PASSWORD) {
+        authenticated = true;
+        this.sessions.add(server);
+        server.send(JSON.stringify({ type: "auth" }));
+        server.send(JSON.stringify({ type: "history", messages: await this.getHistory() }));
+      } else {
+        server.send(JSON.stringify({ type: "error", message: "Неверный пароль" }));
+        server.close();
       }
     });
+    server.addEventListener("close", () => this.sessions.delete(server));
+    server.addEventListener("error", () => this.sessions.delete(server));
+    return new Response(null, { status: 101, webSocket: client });
+  }
 
-    server.addEventListener("close", () => {
-      this.sessions.delete(server);
-    });
-    server.addEventListener("error", () => {
-      this.sessions.delete(server);
-    });
-
-    return new Response(null, {
-      status: 101,
-      webSocket: client
-    });
+  broadcast(data) {
+    const encoded = JSON.stringify(data);
+    for (const socket of this.sessions) {
+      try { socket.send(encoded); }
+      catch { this.sessions.delete(socket); }
+    }
   }
 
   async publish(message) {
-    await this.ctx.storage.put("latest", message);
+    await this.ensureSchema();
+    const createdAt = new Date().toISOString();
+    this.ctx.storage.sql.exec(
+      "INSERT INTO messages (message, created_at) VALUES (?, ?)",
+      message,
+      createdAt
+    );
+    this.ctx.storage.sql.exec(
+      "DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY id DESC LIMIT 50)"
+    );
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT id, message, created_at FROM messages ORDER BY id DESC LIMIT 1"
+    ).toArray();
+    const row = rows[0];
+    const item = { id: row.id, message: row.message, createdAt: row.created_at };
+    this.broadcast({ type: "new", item });
+    return item;
+  }
 
-    const data = JSON.stringify({
-      type: "message",
-      message
-    });
+  async clearHistory() {
+    await this.ensureSchema();
+    this.ctx.storage.sql.exec("DELETE FROM messages");
+    this.broadcast({ type: "cleared" });
+    return true;
+  }
 
-    for (const socket of this.sessions) {
-      try {
-        socket.send(data);
-      } catch (e) {
-        this.sessions.delete(socket);
-      }
-    }
-
+  async deleteMessage(id) {
+    await this.ensureSchema();
+    this.ctx.storage.sql.exec("DELETE FROM messages WHERE id = ?", id);
+    this.broadcast({ type: "deleted", id });
     return true;
   }
 
   async getLatest() {
-    return await this.ctx.storage.get("latest") || "";
+    const history = await this.getHistory();
+    return history.length ? history[0].message : "";
   }
+}
+
+function authorized(request, env) {
+  return request.headers.get("Authorization") === "Bearer " + env.MIRROR_PASSWORD;
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-
     if (url.pathname === "/") {
-      return new Response(PAGE, {
-        headers: { "Content-Type": "text/html; charset=UTF-8" }
-      });
+      return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=UTF-8", "Cache-Control": "no-store" } });
     }
-
     if (url.pathname === "/ws") {
       const id = env.CHAT_ROOM.idFromName("main");
-      const room = env.CHAT_ROOM.get(id);
-      return room.fetch(request);
+      return env.CHAT_ROOM.get(id).fetch(request);
     }
-
-    if (url.pathname === "/api/send" && request.method === "POST") {
-      const auth = request.headers.get("Authorization");
-
-      if (auth !== "Bearer " + env.MIRROR_PASSWORD) {
-        return new Response("Unauthorized", { status: 401 });
-      }
-
-      const data = await request.json();
-
-      if (typeof data.message !== "string") {
-        return new Response("Invalid message", { status: 400 });
-      }
-
+    if (url.pathname.startsWith("/api/")) {
+      if (!authorized(request, env)) return new Response("Unauthorized", { status: 401 });
       const id = env.CHAT_ROOM.idFromName("main");
       const room = env.CHAT_ROOM.get(id);
 
-      await room.publish(data.message);
-
-      return Response.json({ ok: true });
-    }
-
-    if (url.pathname === "/api/read" && request.method === "GET") {
-      const auth = request.headers.get("Authorization");
-
-      if (auth !== "Bearer " + env.MIRROR_PASSWORD) {
-        return new Response("Unauthorized", { status: 401 });
+      if (url.pathname === "/api/send" && request.method === "POST") {
+        let data;
+        try { data = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
+        if (!data || typeof data.message !== "string" || !data.message.trim()) {
+          return new Response("Invalid message", { status: 400 });
+        }
+        const item = await room.publish(data.message);
+        return Response.json({ ok: true, item });
       }
-
-      const id = env.CHAT_ROOM.idFromName("main");
-      const room = env.CHAT_ROOM.get(id);
-
-      return Response.json({
-        message: await room.getLatest()
-      });
+      if (url.pathname === "/api/history" && request.method === "GET") {
+        return Response.json({ messages: await room.getHistory() });
+      }
+      if (url.pathname === "/api/read" && request.method === "GET") {
+        return Response.json({ message: await room.getLatest() });
+      }
+      if (url.pathname === "/api/clear" && request.method === "POST") {
+        await room.clearHistory();
+        return Response.json({ ok: true });
+      }
+      if (url.pathname === "/api/delete" && request.method === "POST") {
+        let data;
+        try { data = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
+        if (!Number.isInteger(data?.id) || data.id < 1) return new Response("Invalid id", { status: 400 });
+        await room.deleteMessage(data.id);
+        return Response.json({ ok: true });
+      }
     }
-
     return new Response("Not found", { status: 404 });
   }
 };
