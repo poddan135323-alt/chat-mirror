@@ -19,7 +19,7 @@ jobs:
           node-version: 20
 
       - name: Install Wrangler
-        run: npm install --no-save wrangler@4
+        run: npm install --no-save wrangler@4.176.0
 
       - name: Deploy Worker
         run: npx wrangler deploy
