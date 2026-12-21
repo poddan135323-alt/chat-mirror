@@ -56,6 +56,8 @@ let localMutationVersion = 0;
 let reconnectEnabled = true;
 let heartbeatTimer = null;
 let lastPongAt = 0;
+let syncTimer = null;
+let historyLoadInProgress = false;
 
 function authHeaders() {
   return { "Authorization": "Bearer " + password.value, "Content-Type": "application/json" };
@@ -127,8 +129,9 @@ function startHeartbeat(currentSocket) {
   }, 25000);
 }
 
-async function loadHistory() {
-  if (!password.value) return;
+async function loadHistory(silent = false) {
+  if (!password.value || historyLoadInProgress) return;
+  historyLoadInProgress = true;
   const requestId = ++historyRequestId;
   const mutationVersion = localMutationVersion;
   try {
@@ -138,25 +141,49 @@ async function loadHistory() {
         messages = [];
         renderHistory();
       }
-      setStatus("Неверный пароль");
+      if (!silent) setStatus("Неверный пароль");
       return;
     }
     if (!response.ok) throw new Error("HTTP " + response.status);
     const data = await response.json();
     if (requestId !== historyRequestId || mutationVersion !== localMutationVersion) return;
-    messages = Array.isArray(data.messages) ? data.messages : [];
-    renderHistory();
+    const incoming = Array.isArray(data.messages) ? data.messages : [];
+    const unchanged = incoming.length === messages.length &&
+      incoming.every((item, index) =>
+        String(item.id) === String(messages[index]?.id) &&
+        item.message === messages[index]?.message &&
+        item.createdAt === messages[index]?.createdAt
+      );
+    if (!unchanged) {
+      messages = incoming;
+      renderHistory();
+    }
   } catch (error) {
-    if (requestId === historyRequestId && mutationVersion === localMutationVersion) {
+    if (!silent && requestId === historyRequestId && mutationVersion === localMutationVersion) {
       setStatus("Не удалось загрузить историю: " + error.message);
     }
+  } finally {
+    historyLoadInProgress = false;
   }
 }
+
+function startHistorySync() {
+  clearInterval(syncTimer);
+  syncTimer = setInterval(() => {
+    if (document.visibilityState === "visible") loadHistory(true);
+  }, 3000);
+}
+
+window.addEventListener("focus", () => loadHistory(true));
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") loadHistory(true);
+});
 
 function connect(isRetry = false) {
   if (!password.value) { setStatus("Введите пароль"); return; }
   if (!isRetry) reconnectEnabled = true;
   clearInterval(heartbeatTimer);
+  clearInterval(syncTimer);
   if (socket) {
     try { socket.onclose = null; socket.close(); } catch {}
   }
@@ -174,6 +201,7 @@ function connect(isRetry = false) {
         setStatus("Подключено");
         startHeartbeat(currentSocket);
         await loadHistory();
+        startHistorySync();
       } else if (data.type === "message" && data.item) {
         upsertMessage(data.item);
       } else if (data.type === "refresh") {
