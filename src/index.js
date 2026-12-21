@@ -51,6 +51,7 @@ const historyEl = document.getElementById("history");
 let socket = null;
 let reconnectTimer = null;
 let messages = [];
+let reconnectEnabled = true;
 
 function authHeaders() {
   return { "Authorization": "Bearer " + password.value, "Content-Type": "application/json" };
@@ -98,7 +99,12 @@ async function loadHistory() {
   if (!password.value) return;
   try {
     const response = await fetch("/api/history", { headers: authHeaders() });
-    if (response.status === 401) { setStatus("Неверный пароль"); return; }
+    if (response.status === 401) {
+      messages = [];
+      renderHistory();
+      setStatus("Неверный пароль");
+      return;
+    }
     if (!response.ok) throw new Error("HTTP " + response.status);
     const data = await response.json();
     messages = data.messages || [];
@@ -106,8 +112,9 @@ async function loadHistory() {
   } catch (error) { setStatus("Не удалось загрузить историю: " + error.message); }
 }
 
-function connect() {
+function connect(isRetry = false) {
   if (!password.value) { setStatus("Введите пароль"); return; }
+  if (!isRetry) reconnectEnabled = true;
   if (socket) {
     try { socket.onclose = null; socket.close(); } catch {}
   }
@@ -126,13 +133,20 @@ function connect() {
         renderHistory();
       } else if (data.type === "cleared") { messages = []; renderHistory(); }
       else if (data.type === "deleted") { messages = messages.filter(item => item.id !== data.id); renderHistory(); }
-      else if (data.type === "error") setStatus(data.message);
+      else if (data.type === "error") {
+        reconnectEnabled = false;
+        clearTimeout(reconnectTimer);
+        messages = [];
+        renderHistory();
+        setStatus(data.message);
+        currentSocket.close();
+      }
     } catch {}
   };
   currentSocket.onclose = () => {
     if (socket !== currentSocket) return;
     setStatus("Соединение закрыто");
-    if (password.value) reconnectTimer = setTimeout(connect, 5000);
+    if (password.value && reconnectEnabled) reconnectTimer = setTimeout(() => connect(true), 5000);
   };
   currentSocket.onerror = () => setStatus("Ошибка соединения");
 }
