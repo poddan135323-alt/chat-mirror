@@ -52,6 +52,8 @@ let socket = null;
 let reconnectTimer = null;
 let messages = [];
 let reconnectEnabled = true;
+let localChangesSinceConnect = false;
+const deletedIds = new Set();
 
 function authHeaders() {
   return { "Authorization": "Bearer " + password.value, "Content-Type": "application/json" };
@@ -127,12 +129,24 @@ function connect(isRetry = false) {
     try {
       const data = JSON.parse(event.data);
       if (data.type === "auth") { setStatus("Подключено"); }
-      else if (data.type === "history") { messages = data.messages || []; renderHistory(); }
-      else if (data.type === "new") {
-        messages = [data.item, ...messages.filter(item => item.id !== data.item.id)].slice(0, 50);
+      else if (data.type === "history") {
+        const incoming = data.messages || [];
+        if (!localChangesSinceConnect) {
+          messages = incoming;
+        } else {
+          const merged = new Map();
+          for (const item of incoming) if (!deletedIds.has(String(item.id))) merged.set(String(item.id), item);
+          for (const item of messages) if (!deletedIds.has(String(item.id))) merged.set(String(item.id), item);
+          messages = Array.from(merged.values()).sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 50);
+        }
         renderHistory();
-      } else if (data.type === "cleared") { messages = []; renderHistory(); }
-      else if (data.type === "deleted") { messages = messages.filter(item => item.id !== data.id); renderHistory(); }
+      }
+      else if (data.type === "new") {
+        localChangesSinceConnect = true;
+        messages = [data.item, ...messages.filter(item => Number(item.id) !== Number(data.item.id))].slice(0, 50);
+        renderHistory();
+      } else if (data.type === "cleared") { localChangesSinceConnect = true; messages = []; deletedIds.clear(); renderHistory(); }
+      else if (data.type === "deleted") { localChangesSinceConnect = true; deletedIds.add(String(data.id)); messages = messages.filter(item => Number(item.id) !== Number(data.id)); renderHistory(); }
       else if (data.type === "error") {
         reconnectEnabled = false;
         clearTimeout(reconnectTimer);
@@ -165,6 +179,8 @@ async function deleteMessage(id, button) {
       setStatus("Удаление не выполнено: HTTP " + response.status + (detail ? " — " + detail : ""));
       return;
     }
+    localChangesSinceConnect = true;
+    deletedIds.add(String(id));
     messages = messages.filter(item => Number(item.id) !== Number(id));
     renderHistory();
     setStatus("Сообщение удалено");
@@ -189,6 +205,7 @@ document.getElementById("send").onclick = async () => {
     }
     const result = await response.json();
     if (result.item) {
+      localChangesSinceConnect = true;
       messages = [result.item, ...messages.filter(item => Number(item.id) !== Number(result.item.id))].slice(0, 50);
       renderHistory();
     }
@@ -382,8 +399,11 @@ export default {
       if (url.pathname === "/api/delete" && request.method === "POST") {
         let data;
         try { data = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
-        const messageId = Number(data?.id);
-        if (!Number.isSafeInteger(messageId) || messageId < 1) return new Response("Invalid id", { status: 400 });
+        const rawId = data?.id ?? data?.messageId ?? data?.message_id;
+        const messageId = typeof rawId === "string" ? Number(rawId.trim()) : Number(rawId);
+        if (!Number.isSafeInteger(messageId) || messageId < 1) {
+          return new Response("Invalid id (received: " + JSON.stringify(rawId) + ")", { status: 400 });
+        }
         await room.deleteMessage(messageId);
         return Response.json({ ok: true, id: messageId });
       }
