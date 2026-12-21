@@ -222,8 +222,8 @@ document.getElementById("clear").onclick = async () => {
   } catch (error) { setStatus("Ошибка очистки: " + error.message); }
 };
 
-password.addEventListener("change", () => { connect(); loadHistory(); });
-password.addEventListener("keydown", event => { if (event.key === "Enter") { connect(); loadHistory(); } });
+password.addEventListener("change", () => connect());
+password.addEventListener("keydown", event => { if (event.key === "Enter") connect(); });
 </script>
 </body>
 </html>`;
