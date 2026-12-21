@@ -54,6 +54,8 @@ let messages = [];
 let historyRequestId = 0;
 let localMutationVersion = 0;
 let reconnectEnabled = true;
+let heartbeatTimer = null;
+let lastPongAt = 0;
 
 function authHeaders() {
   return { "Authorization": "Bearer " + password.value, "Content-Type": "application/json" };
@@ -98,12 +100,31 @@ function renderHistory() {
 }
 
 function upsertMessage(item) {
-  if (!item || item.id === undefined) return;
+  if (!item || item.id === undefined) return false;
+  const id = String(item.id);
+  if (messages.some(existing => String(existing.id) === id)) return false;
   localMutationVersion++;
-  messages = [item, ...messages.filter(existing => String(existing.id) !== String(item.id))]
-    .sort((a, b) => Number(b.id) - Number(a.id))
-    .slice(0, 50);
+  messages = [item, ...messages].sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 50);
   renderHistory();
+  return true;
+}
+
+function applyCleared() {
+  historyRequestId++;
+  localMutationVersion++;
+  messages = [];
+  renderHistory();
+}
+
+function startHeartbeat(currentSocket) {
+  clearInterval(heartbeatTimer);
+  lastPongAt = Date.now();
+  heartbeatTimer = setInterval(() => {
+    if (socket !== currentSocket || currentSocket.readyState !== WebSocket.OPEN) return;
+    if (Date.now() - lastPongAt > 55000) { currentSocket.close(); return; }
+    try { currentSocket.send(JSON.stringify({ type: "ping" })); }
+    catch { currentSocket.close(); }
+  }, 25000);
 }
 
 async function loadHistory() {
@@ -111,7 +132,7 @@ async function loadHistory() {
   const requestId = ++historyRequestId;
   const mutationVersion = localMutationVersion;
   try {
-    const response = await fetch("/api/history", { headers: authHeaders() });
+    const response = await fetch("/api/history", { headers: authHeaders(), cache: "no-store" });
     if (response.status === 401) {
       if (requestId === historyRequestId && mutationVersion === localMutationVersion) {
         messages = [];
@@ -126,7 +147,9 @@ async function loadHistory() {
     messages = Array.isArray(data.messages) ? data.messages : [];
     renderHistory();
   } catch (error) {
-    if (requestId === historyRequestId) setStatus("Не удалось загрузить историю: " + error.message);
+    if (requestId === historyRequestId && mutationVersion === localMutationVersion) {
+      setStatus("Не удалось загрузить историю: " + error.message);
+    }
   }
 }
 
@@ -142,18 +165,20 @@ function connect(isRetry = false) {
   socket = currentSocket;
   currentSocket.onopen = () => currentSocket.send(password.value);
   currentSocket.onmessage = async event => {
+    if (socket !== currentSocket) return;
     try {
       const data = JSON.parse(event.data);
+      if (data.type === "pong") { lastPongAt = Date.now(); return; }
       if (data.type === "auth") {
         setStatus("Подключено");
+        startHeartbeat(currentSocket);
         await loadHistory();
       } else if (data.type === "message" && data.item) {
         upsertMessage(data.item);
       } else if (data.type === "refresh") {
         await loadHistory();
       } else if (data.type === "cleared") {
-        messages = [];
-        renderHistory();
+        applyCleared();
       } else if (data.type === "error") {
         reconnectEnabled = false;
         clearTimeout(reconnectTimer);
@@ -162,10 +187,13 @@ function connect(isRetry = false) {
         setStatus(data.message);
         currentSocket.close();
       }
-    } catch {}
+    } catch (error) {
+      if (socket === currentSocket) setStatus("Ошибка обработки сообщения сервера");
+    }
   };
   currentSocket.onclose = () => {
     if (socket !== currentSocket) return;
+    clearInterval(heartbeatTimer);
     setStatus("Соединение закрыто");
     if (password.value && reconnectEnabled) reconnectTimer = setTimeout(() => connect(true), 5000);
   };
@@ -186,6 +214,7 @@ async function deleteMessage(id, button) {
       setStatus("Удаление не выполнено: HTTP " + response.status + (detail ? " — " + detail : ""));
       return;
     }
+    historyRequestId++;
     localMutationVersion++;
     messages = messages.filter(item => String(item.id) !== String(id));
     renderHistory();
@@ -200,6 +229,7 @@ async function deleteMessage(id, button) {
 document.getElementById("send").onclick = async () => {
   if (!password.value) { setStatus("Сначала введите пароль"); return; }
   if (!input.value.trim()) { setStatus("Сообщение пустое"); return; }
+  if (input.value.length > 100000) { setStatus("Сообщение слишком длинное (максимум 100 000 символов)"); return; }
   const button = document.getElementById("send");
   button.disabled = true;
   try {
@@ -235,9 +265,7 @@ document.getElementById("clear").onclick = async () => {
     const response = await fetch("/api/clear", { method: "POST", headers: authHeaders() });
     if (response.status === 401) { setStatus("Неверный пароль"); return; }
     if (!response.ok) throw new Error("HTTP " + response.status);
-    localMutationVersion++;
-    messages = [];
-    renderHistory();
+    applyCleared();
     setStatus("История очищена");
   } catch (error) { setStatus("Ошибка очистки: " + error.message); }
 };
@@ -259,6 +287,8 @@ export class ChatRoom extends DurableObject {
 
   async ensureSchema() {
     if (this.schemaReady) return;
+    if (!this.schemaPromise) {
+      this.schemaPromise = (async () => {
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -280,6 +310,12 @@ export class ChatRoom extends DurableObject {
       await this.ctx.storage.put("history_migrated", true);
     }
     this.schemaReady = true;
+      })().catch(error => {
+        this.schemaPromise = null;
+        throw error;
+      });
+    }
+    return this.schemaPromise;
   }
 
   async getHistory() {
@@ -297,7 +333,13 @@ export class ChatRoom extends DurableObject {
     let authenticated = false;
 
     server.addEventListener("message", async event => {
-      if (authenticated) return;
+      if (authenticated) {
+        try {
+          const data = JSON.parse(event.data);
+          if (data.type === "ping") server.send(JSON.stringify({ type: "pong" }));
+        } catch {}
+        return;
+      }
       if (event.data === this.env.MIRROR_PASSWORD) {
         authenticated = true;
         this.sessions.add(server);
@@ -344,7 +386,6 @@ export class ChatRoom extends DurableObject {
     await this.ensureSchema();
     this.ctx.storage.sql.exec("DELETE FROM messages");
     this.broadcast({ type: "cleared" });
-    return true;
   }
 
   async deleteMessage(id) {
@@ -353,18 +394,13 @@ export class ChatRoom extends DurableObject {
     if (!normalizedId) throw new Error("Invalid message ID");
     const numericId = Number(normalizedId);
     if (!Number.isSafeInteger(numericId) || numericId <= 0) throw new Error("Invalid message ID");
-    const deleted = this.ctx.storage.sql
-      .exec("DELETE FROM messages WHERE id = ? RETURNING id", numericId)
-      .toArray();
-    if (deleted.length === 0) throw new Error("Message not found");
+    this.ctx.storage.sql.exec("DELETE FROM messages WHERE id = ?", numericId);
+    const changes = this.ctx.storage.sql.exec("SELECT changes() AS count").toArray()[0]?.count ?? 0;
+    if (Number(changes) === 0) throw new Error("Message not found");
     this.broadcast({ type: "refresh" });
     return true;
   }
 
-  async getLatest() {
-    const history = await this.getHistory();
-    return history.length ? history[0].message : "";
-  }
 }
 
 function authorized(request, env) {
@@ -378,6 +414,8 @@ export default {
       return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=UTF-8", "Cache-Control": "no-store" } });
     }
     if (url.pathname === "/ws") {
+      const origin = request.headers.get("Origin");
+      if (origin && origin !== url.origin) return new Response("Forbidden", { status: 403 });
       const id = env.CHAT_ROOM.idFromName("main");
       return env.CHAT_ROOM.get(id).fetch(request);
     }
@@ -392,14 +430,17 @@ export default {
         if (!data || typeof data.message !== "string" || !data.message.trim()) {
           return new Response("Invalid message", { status: 400 });
         }
+        if (data.message.length > 100000) {
+          return new Response("Message too long (maximum 100000 characters)", { status: 413 });
+        }
         const item = await room.publish(data.message);
         return Response.json({ ok: true, item });
       }
       if (url.pathname === "/api/history" && request.method === "GET") {
-        return Response.json({ messages: await room.getHistory() });
-      }
-      if (url.pathname === "/api/read" && request.method === "GET") {
-        return Response.json({ message: await room.getLatest() });
+        return Response.json(
+          { messages: await room.getHistory() },
+          { headers: { "Cache-Control": "no-store, no-cache, must-revalidate" } }
+        );
       }
       if (url.pathname === "/api/clear" && request.method === "POST") {
         await room.clearHistory();
