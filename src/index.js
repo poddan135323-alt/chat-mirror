@@ -185,7 +185,6 @@ function connect(isRetry = false) {
   startHistorySync();
   loadHistory(true);
   clearInterval(heartbeatTimer);
-  clearInterval(syncTimer);
   if (socket) {
     try { socket.onclose = null; socket.close(); } catch {}
   }
