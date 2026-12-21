@@ -88,7 +88,7 @@ function renderHistory() {
     const remove = document.createElement("button");
     remove.className = "danger";
     remove.textContent = "Удалить";
-    remove.onclick = () => deleteMessage(item.id);
+    remove.onclick = () => deleteMessage(item.id, remove);
     actions.append(copy, remove);
     card.append(time, body, actions);
     historyEl.appendChild(card);
@@ -151,17 +151,28 @@ function connect(isRetry = false) {
   currentSocket.onerror = () => setStatus("Ошибка соединения");
 }
 
-async function deleteMessage(id) {
-  if (!password.value) return;
+async function deleteMessage(id, button) {
+  if (!password.value) { setStatus("Сначала введите пароль"); return; }
+  if (button) button.disabled = true;
   try {
-    const response = await fetch("/api/delete", { method: "POST", headers: authHeaders(), body: JSON.stringify({ id }) });
+    const response = await fetch("/api/delete", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ id: Number(id) })
+    });
     if (!response.ok) {
-      setStatus("Не удалось удалить сообщение");
+      const detail = (await response.text()).slice(0, 180);
+      setStatus("Удаление не выполнено: HTTP " + response.status + (detail ? " — " + detail : ""));
       return;
     }
-    await loadHistory();
+    messages = messages.filter(item => Number(item.id) !== Number(id));
+    renderHistory();
     setStatus("Сообщение удалено");
-  } catch { setStatus("Ошибка удаления сообщения"); }
+  } catch (error) {
+    setStatus("Ошибка удаления: " + error.message);
+  } finally {
+    if (button) button.disabled = false;
+  }
 }
 
 document.getElementById("send").onclick = async () => {
@@ -172,10 +183,17 @@ document.getElementById("send").onclick = async () => {
   try {
     const response = await fetch("/api/send", { method: "POST", headers: authHeaders(), body: JSON.stringify({ message: input.value }) });
     if (response.status === 401) { setStatus("Неверный пароль"); return; }
-    if (!response.ok) throw new Error("HTTP " + response.status);
+    if (!response.ok) {
+      const detail = (await response.text()).slice(0, 180);
+      throw new Error("HTTP " + response.status + (detail ? " — " + detail : ""));
+    }
+    const result = await response.json();
+    if (result.item) {
+      messages = [result.item, ...messages.filter(item => Number(item.id) !== Number(result.item.id))].slice(0, 50);
+      renderHistory();
+    }
     input.value = "";
     setStatus("Сообщение отправлено");
-    await loadHistory();
   } catch (error) { setStatus("Ошибка отправки: " + error.message); }
   finally { button.disabled = false; }
 };
@@ -364,9 +382,10 @@ export default {
       if (url.pathname === "/api/delete" && request.method === "POST") {
         let data;
         try { data = await request.json(); } catch { return new Response("Invalid JSON", { status: 400 }); }
-        if (!Number.isInteger(data?.id) || data.id < 1) return new Response("Invalid id", { status: 400 });
-        await room.deleteMessage(data.id);
-        return Response.json({ ok: true });
+        const messageId = Number(data?.id);
+        if (!Number.isSafeInteger(messageId) || messageId < 1) return new Response("Invalid id", { status: 400 });
+        await room.deleteMessage(messageId);
+        return Response.json({ ok: true, id: messageId });
       }
     }
     return new Response("Not found", { status: 404 });
