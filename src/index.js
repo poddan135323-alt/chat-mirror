@@ -123,7 +123,7 @@ function connect(isRetry = false) {
   const currentSocket = new WebSocket(protocol + "//" + location.host + "/ws");
   socket = currentSocket;
   currentSocket.onopen = () => currentSocket.send(password.value);
-  currentSocket.onmessage = event => {
+  currentSocket.onmessage = async event => {
     try {
       const data = JSON.parse(event.data);
       if (data.type === "auth") {
