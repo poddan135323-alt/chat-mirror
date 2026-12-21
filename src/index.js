@@ -182,6 +182,8 @@ document.addEventListener("visibilitychange", () => {
 function connect(isRetry = false) {
   if (!password.value) { setStatus("Введите пароль"); return; }
   if (!isRetry) reconnectEnabled = true;
+  startHistorySync();
+  loadHistory(true);
   clearInterval(heartbeatTimer);
   clearInterval(syncTimer);
   if (socket) {
