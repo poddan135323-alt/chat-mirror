@@ -109,11 +109,10 @@ function upsertMessage(item) {
 async function loadHistory() {
   if (!password.value) return;
   const requestId = ++historyRequestId;
-  const mutationVersion = localMutationVersion;
   try {
     const response = await fetch("/api/history", { headers: authHeaders() });
     if (response.status === 401) {
-      if (requestId === historyRequestId && mutationVersion === localMutationVersion) {
+      if (requestId === historyRequestId) {
         messages = [];
         renderHistory();
       }
@@ -122,8 +121,8 @@ async function loadHistory() {
     }
     if (!response.ok) throw new Error("HTTP " + response.status);
     const data = await response.json();
-    if (requestId !== historyRequestId || mutationVersion !== localMutationVersion) return;
-    messages = data.messages || [];
+    if (requestId !== historyRequestId) return;
+    messages = Array.isArray(data.messages) ? data.messages : [];
     renderHistory();
   } catch (error) {
     if (requestId === historyRequestId) setStatus("Не удалось загрузить историю: " + error.message);
@@ -148,7 +147,7 @@ function connect(isRetry = false) {
         setStatus("Подключено");
         await loadHistory();
       } else if (data.type === "message" && data.item) {
-        upsertMessage(data.item);
+        await loadHistory();
       } else if (data.type === "refresh") {
         await loadHistory();
       } else if (data.type === "cleared") {
@@ -209,21 +208,9 @@ document.getElementById("send").onclick = async () => {
       const detail = (await response.text()).slice(0, 180);
       throw new Error("HTTP " + response.status + (detail ? " — " + detail : ""));
     }
-    const result = await response.json();
+    await response.json();
     input.value = "";
-    if (Array.isArray(result.messages)) {
-      const byId = new Map(messages.map(item => [String(item.id), item]));
-      for (const item of result.messages) byId.set(String(item.id), item);
-      if (result.item) byId.set(String(result.item.id), result.item);
-      messages = Array.from(byId.values())
-        .sort((a, b) => Number(b.id) - Number(a.id))
-        .slice(0, 50);
-      localMutationVersion++;
-      renderHistory();
-    } else {
-      upsertMessage(result.item);
-      await loadHistory();
-    }
+    await loadHistory();
     setStatus("Сообщение отправлено");
   } catch (error) { setStatus("Ошибка отправки: " + error.message); }
   finally { button.disabled = false; }
