@@ -51,6 +51,8 @@ const historyEl = document.getElementById("history");
 let socket = null;
 let reconnectTimer = null;
 let messages = [];
+let historyRequestId = 0;
+let localMutationVersion = 0;
 let reconnectEnabled = true;
 
 function authHeaders() {
@@ -97,6 +99,7 @@ function renderHistory() {
 
 function upsertMessage(item) {
   if (!item || item.id === undefined) return;
+  localMutationVersion++;
   messages = [item, ...messages.filter(existing => String(existing.id) !== String(item.id))]
     .sort((a, b) => Number(b.id) - Number(a.id))
     .slice(0, 50);
@@ -105,19 +108,26 @@ function upsertMessage(item) {
 
 async function loadHistory() {
   if (!password.value) return;
+  const requestId = ++historyRequestId;
+  const mutationVersion = localMutationVersion;
   try {
     const response = await fetch("/api/history", { headers: authHeaders() });
     if (response.status === 401) {
-      messages = [];
-      renderHistory();
+      if (requestId === historyRequestId && mutationVersion === localMutationVersion) {
+        messages = [];
+        renderHistory();
+      }
       setStatus("Неверный пароль");
       return;
     }
     if (!response.ok) throw new Error("HTTP " + response.status);
     const data = await response.json();
+    if (requestId !== historyRequestId || mutationVersion !== localMutationVersion) return;
     messages = data.messages || [];
     renderHistory();
-  } catch (error) { setStatus("Не удалось загрузить историю: " + error.message); }
+  } catch (error) {
+    if (requestId === historyRequestId) setStatus("Не удалось загрузить историю: " + error.message);
+  }
 }
 
 function connect(isRetry = false) {
@@ -176,6 +186,7 @@ async function deleteMessage(id, button) {
       setStatus("Удаление не выполнено: HTTP " + response.status + (detail ? " — " + detail : ""));
       return;
     }
+    localMutationVersion++;
     messages = messages.filter(item => String(item.id) !== String(id));
     renderHistory();
     setStatus("Сообщение удалено");
@@ -224,6 +235,7 @@ document.getElementById("clear").onclick = async () => {
     const response = await fetch("/api/clear", { method: "POST", headers: authHeaders() });
     if (response.status === 401) { setStatus("Неверный пароль"); return; }
     if (!response.ok) throw new Error("HTTP " + response.status);
+    localMutationVersion++;
     messages = [];
     renderHistory();
     setStatus("История очищена");
@@ -341,8 +353,10 @@ export class ChatRoom extends DurableObject {
     if (!normalizedId) throw new Error("Invalid message ID");
     const numericId = Number(normalizedId);
     if (!Number.isSafeInteger(numericId) || numericId <= 0) throw new Error("Invalid message ID");
-    const result = this.ctx.storage.sql.exec("DELETE FROM messages WHERE id = ?", numericId);
-    if (result.rowsWritten === 0) throw new Error("Message not found");
+    const deleted = this.ctx.storage.sql
+      .exec("DELETE FROM messages WHERE id = ? RETURNING id", numericId)
+      .toArray();
+    if (deleted.length === 0) throw new Error("Message not found");
     this.broadcast({ type: "refresh" });
     return true;
   }
@@ -398,8 +412,15 @@ export default {
         if ((typeof rawId !== "string" && typeof rawId !== "number") || !String(rawId).trim()) {
           return new Response("Invalid message ID", { status: 400 });
         }
-        await room.deleteMessage(String(rawId));
-        return Response.json({ ok: true, id: String(rawId) });
+        try {
+          await room.deleteMessage(String(rawId));
+          return Response.json({ ok: true, id: String(rawId) });
+        } catch (error) {
+          return Response.json(
+            { ok: false, error: String(error?.message || error) },
+            { status: 500 }
+          );
+        }
       }
     }
     return new Response("Not found", { status: 404 });
