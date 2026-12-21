@@ -95,6 +95,14 @@ function renderHistory() {
   }
 }
 
+function upsertMessage(item) {
+  if (!item || item.id === undefined) return;
+  messages = [item, ...messages.filter(existing => String(existing.id) !== String(item.id))]
+    .sort((a, b) => Number(b.id) - Number(a.id))
+    .slice(0, 50);
+  renderHistory();
+}
+
 async function loadHistory() {
   if (!password.value) return;
   try {
@@ -129,10 +137,14 @@ function connect(isRetry = false) {
       if (data.type === "auth") {
         setStatus("Подключено");
         await loadHistory();
-      } else if (data.type === "message" || data.type === "refresh") {
+      } else if (data.type === "message" && data.item) {
+        upsertMessage(data.item);
+      } else if (data.type === "refresh") {
         await loadHistory();
-      }
-      else if (data.type === "error") {
+      } else if (data.type === "cleared") {
+        messages = [];
+        renderHistory();
+      } else if (data.type === "error") {
         reconnectEnabled = false;
         clearTimeout(reconnectTimer);
         messages = [];
@@ -164,7 +176,8 @@ async function deleteMessage(id, button) {
       setStatus("Удаление не выполнено: HTTP " + response.status + (detail ? " — " + detail : ""));
       return;
     }
-    await loadHistory();
+    messages = messages.filter(item => String(item.id) !== String(id));
+    renderHistory();
     setStatus("Сообщение удалено");
   } catch (error) {
     setStatus("Ошибка удаления: " + error.message);
@@ -185,8 +198,9 @@ document.getElementById("send").onclick = async () => {
       const detail = (await response.text()).slice(0, 180);
       throw new Error("HTTP " + response.status + (detail ? " — " + detail : ""));
     }
+    const result = await response.json();
     input.value = "";
-    await loadHistory();
+    upsertMessage(result.item);
     setStatus("Сообщение отправлено");
   } catch (error) { setStatus("Ошибка отправки: " + error.message); }
   finally { button.disabled = false; }
@@ -310,7 +324,7 @@ export class ChatRoom extends DurableObject {
     ).toArray();
     const row = rows[0];
     const item = { id: row.id, message: row.message, createdAt: row.created_at };
-    this.broadcast({ type: "message", message });
+    this.broadcast({ type: "message", item });
     return item;
   }
 
@@ -325,7 +339,10 @@ export class ChatRoom extends DurableObject {
     await this.ensureSchema();
     const normalizedId = String(id ?? "").trim();
     if (!normalizedId) throw new Error("Invalid message ID");
-    this.ctx.storage.sql.exec("DELETE FROM messages WHERE CAST(id AS TEXT) = ?", normalizedId);
+    const numericId = Number(normalizedId);
+    if (!Number.isSafeInteger(numericId) || numericId <= 0) throw new Error("Invalid message ID");
+    const result = this.ctx.storage.sql.exec("DELETE FROM messages WHERE id = ?", numericId);
+    if (result.rowsWritten === 0) throw new Error("Message not found");
     this.broadcast({ type: "refresh" });
     return true;
   }
