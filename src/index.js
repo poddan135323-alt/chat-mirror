@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
-const PAGE = \`<!doctype html>
+const PAGE = `<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
@@ -197,7 +197,7 @@ window.addEventListener("online",()=>{if(passwordEl.value&&!connected())connect(
 })();
 </script>
 </body>
-</html>\`;
+</html>`;
 
 export class ChatRoom extends DurableObject {
   constructor(ctx, env) {
@@ -213,13 +213,13 @@ export class ChatRoom extends DurableObject {
     if (this.schemaReady) return;
     if (!this.schemaPromise) {
       this.schemaPromise = (async () => {
-        this.ctx.storage.sql.exec(\`
+        this.ctx.storage.sql.exec(`
           CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             message TEXT NOT NULL,
             created_at TEXT NOT NULL
           )
-        \`);
+        `);
         const migrated = await this.ctx.storage.get("history_migrated");
         if (!migrated) {
           const latest = await this.ctx.storage.get("latest");
