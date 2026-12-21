@@ -126,7 +126,7 @@ function connect(isRetry = false) {
   currentSocket.onmessage = event => {
     try {
       const data = JSON.parse(event.data);
-      if (data.type === "auth") { setStatus("Подключено"); loadHistory(); }
+      if (data.type === "auth") { setStatus("Подключено"); }
       else if (data.type === "history") { messages = data.messages || []; renderHistory(); }
       else if (data.type === "new") {
         messages = [data.item, ...messages.filter(item => item.id !== data.item.id)].slice(0, 50);
